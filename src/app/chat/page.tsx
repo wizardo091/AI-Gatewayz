@@ -2,6 +2,7 @@
 "use client"
 
 import { useState, useRef, useEffect, useMemo } from 'react';
+import { useSearchParams } from 'next/navigation';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Card, CardContent } from '@/components/ui/card';
@@ -35,11 +36,12 @@ import {
 import { ModelSelect, type ModelOption } from '@/components/chat/model-select';
 import './chat.css';
 import { ScrollArea } from '@/components/ui/scroll-area';
-import { chat } from '@/app/actions';
 import { useToast } from '@/hooks/use-toast';
 import { Skeleton } from '@/components/ui/skeleton';
 import { format, isToday, isYesterday, formatDistanceToNow } from 'date-fns';
 import { getApiKey } from '@/lib/api';
+import { streamChat } from '@/lib/streaming-chat';
+import { StreamingMessage } from '@/components/chat/streaming-message';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
@@ -49,6 +51,7 @@ import 'katex/dist/katex.min.css';
 type Message = {
     role: 'user' | 'assistant';
     content: string;
+    reasoning?: string;
 };
 
 type ChatSession = {
@@ -397,10 +400,13 @@ const ChatSkeleton = () => (
 );
 
 export default function ChatPage() {
+    const searchParams = useSearchParams();
     const [message, setMessage] = useState('');
     const [sessions, setSessions] = useState<ChatSession[]>([]);
     const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
     const [loading, setLoading] = useState(false);
+    const [streamingContent, setStreamingContent] = useState('');
+    const [streamingReasoning, setStreamingReasoning] = useState('');
     const [selectedModel, setSelectedModel] = useState<ModelOption | null>({
         value: 'switchpoint/router',
         label: 'Switchpoint Router',
@@ -409,6 +415,27 @@ export default function ChatPage() {
     const { toast } = useToast();
     const chatContainerRef = useRef<HTMLDivElement>(null);
     const messageInputRef = useRef<HTMLInputElement>(null);
+
+    // Handle model from URL parameter
+    useEffect(() => {
+        const modelParam = searchParams.get('model');
+        if (modelParam) {
+            // Fetch the model details from API to get the label
+            fetch(`${process.env.NEXT_PUBLIC_API_BASE_URL || 'https://api.gatewayz.ai'}/models`)
+                .then(res => res.json())
+                .then(data => {
+                    const foundModel = data.data?.find((m: any) => m.id === modelParam);
+                    if (foundModel) {
+                        setSelectedModel({
+                            value: foundModel.id,
+                            label: foundModel.name,
+                            category: foundModel.pricing?.prompt ? 'Paid' : 'Free'
+                        });
+                    }
+                })
+                .catch(err => console.error('Failed to fetch model:', err));
+        }
+    }, [searchParams]);
 
      const activeSession = useMemo(() => {
         return sessions.find(s => s.id === activeSessionId) || null;
@@ -539,16 +566,17 @@ export default function ChatPage() {
             });
             return;
         }
-        
-        const isFirstMessage = messages.length === 0;
 
-        const updatedMessages: Message[] = [...messages, { role: 'user' as const, content: message }];
-        
+        const isFirstMessage = messages.length === 0;
+        const userMessage = message;
+
+        const updatedMessages: Message[] = [...messages, { role: 'user' as const, content: userMessage }];
+
         const updatedSessions = sessions.map(session => {
             if (session.id === activeSessionId) {
-                return { 
+                return {
                     ...session,
-                    title: isFirstMessage ? message : session.title,
+                    title: isFirstMessage ? userMessage : session.title,
                     messages: updatedMessages,
                     updatedAt: new Date()
                 };
@@ -556,9 +584,11 @@ export default function ChatPage() {
             return session;
         });
         setSessions(updatedSessions);
-        
+
         setMessage('');
         setLoading(true);
+        setStreamingContent('');
+        setStreamingReasoning('');
 
         try {
             const apiKey = getApiKey();
@@ -572,38 +602,56 @@ export default function ChatPage() {
                 return;
             }
 
-            const response = await chat({
-                modelName: selectedModel.value,
-                prompt: message,
-                apiKey,
+            // Simple fetch for now
+            const response = await fetch('/api/chat', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    model: selectedModel.value,
+                    message: userMessage,
+                    apiKey,
+                }),
             });
-             const finalSessions = sessions.map(session => {
+
+            if (!response.ok) {
+                throw new Error('Failed to get response');
+            }
+
+            const data = await response.json();
+            const content = data.response || 'No response';
+
+            const finalSessions = sessions.map(session => {
                 if (session.id === activeSessionId) {
-                    return { 
+                    return {
                         ...session,
-                        title: isFirstMessage ? message : session.title,
-                        messages: [...updatedMessages, { role: 'assistant' as const, content: response }],
+                        title: isFirstMessage ? userMessage : session.title,
+                        messages: [...updatedMessages, {
+                            role: 'assistant' as const,
+                            content,
+                        }],
                         updatedAt: new Date()
                     };
                 }
                 return session;
             });
-             setSessions(finalSessions);
+            setSessions(finalSessions);
+            setLoading(false);
         } catch (error) {
             toast({
                 title: "Error",
                 description: `An error occurred: ${error instanceof Error ? error.message : 'Unknown error'}`,
                 variant: 'destructive'
             });
-             // Revert message update on error
-             const revertedSessions = sessions.map(session => {
+            // Revert message update on error
+            const revertedSessions = sessions.map(session => {
                 if (session.id === activeSessionId) {
                     return { ...session, messages };
                 }
                 return session;
             });
-             setSessions(revertedSessions);
-        } finally {
+            setSessions(revertedSessions);
+            setStreamingContent('');
+            setStreamingReasoning('');
             setLoading(false);
         }
     };
@@ -670,9 +718,36 @@ export default function ChatPage() {
           {messages.length > 0 && (
             <div ref={chatContainerRef} className="flex-1   ml-20 flex flex-col gap-6 overflow-y-auto p-6 bg-card">
               {messages.map((msg, index) => (
-                <ChatMessage key={index} message={msg} modelName={selectedModel?.label} />
+                <div key={index} className={`flex items-start gap-3 ${msg.role === 'user' ? 'justify-end' : ''}`}>
+                  <div className={`flex flex-col gap-1 ${msg.role === 'user' ? 'items-end' : 'items-start'}`}>
+                    {msg.role === 'user' ? (
+                      <div className="rounded-lg p-3 bg-primary text-primary-foreground">
+                        <div className="text-sm whitespace-pre-wrap text-white">{msg.content}</div>
+                      </div>
+                    ) : (
+                      <StreamingMessage
+                        content={msg.content}
+                        reasoning={msg.reasoning}
+                        modelName={selectedModel?.label}
+                        isStreaming={false}
+                      />
+                    )}
+                  </div>
+                </div>
               ))}
-              {loading && <ChatSkeleton />}
+              {loading && streamingContent && (
+                <div className="flex items-start gap-3">
+                  <div className="flex flex-col gap-1 items-start">
+                    <StreamingMessage
+                      content={streamingContent}
+                      reasoning={streamingReasoning}
+                      modelName={selectedModel?.label}
+                      isStreaming={true}
+                    />
+                  </div>
+                </div>
+              )}
+              {loading && !streamingContent && <ChatSkeleton />}
             </div>
           )}
 
